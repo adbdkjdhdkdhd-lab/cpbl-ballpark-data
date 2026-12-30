@@ -11,7 +11,11 @@
   完整比賽紀錄源自 rebas.tw Open Data（ODC-By 1.0 授權，需標示來源）；
   進階排行榜來自官方數據站 stats.cpbl.com.tw。官網 cpbl.com.tw 從 GitHub
   Actions IP 被 WAF 擋（假 404/403），直爬程式保留但預設關閉
-  （`OFFICIAL_SCRAPE=1` 才啟用當備援）。教練資料目前無來源，輸出空陣列。
+  （`OFFICIAL_SCRAPE=1` 才啟用當備援；參數形狀 calendar='YYYY/01/01'
+  送 1 月回整年）。教練資料目前無來源，輸出空陣列。
+  另抓國際賽（失敗不擋整體資料）：WBC 經典賽來自 MLB Stats API
+  （statsapi.mlb.com，sportId=51）、亞洲冬盟來自 awb.cpbl.com.tw
+  同一套 getgamedatas API，輸出在加密資料的 `international` 欄位。
   抓取或驗證失敗時 workflow 會失敗並印出原因，**不會覆蓋**舊的加密資料。
 - `scripts/encrypt_data.py`：用 `DATA_PASSWORD` secret 把 JSON 加密成
   `data/cpbl-data.enc.js`（ChaCha20 + PBKDF2-HMAC-SHA256 + HMAC 驗證）。

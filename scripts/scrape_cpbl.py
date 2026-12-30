@@ -28,7 +28,19 @@ so a bad scrape never overwrites good data.
 
 Output JSON:
   {updatedAt, source, seasons: {YYYY: {games, standings, teamTables,
-   leaders, players, coaches}}}
+   leaders, players, coaches}},
+   international: {wbc: [games], winterLeague: [games]}}
+International games (v2.5, shapes from the user's earlier scraper):
+WBC from the MLB Stats API (statsapi.mlb.com/api/v1/schedule,
+sportId=51 = World Baseball Classic), team names translated to
+Chinese; Asia Winter League from awb.cpbl.com.tw using the same
+getgamedatas API as cpbl.com.tw. Both are best-effort: failure logs
+a warning and yields [], never failing validation.
+Official fallback request shape (also from the user's scraper, which
+ran fine from a residential IP): POST /schedule/getgamedatas with
+calendar='YYYY/01/01', location='', kindCode, headers
+RequestVerificationToken + X-Requested-With + Referer=/schedule;
+calendar=January returns the WHOLE year, so one POST per kind.
 Game fields align with the app frontend: id, date (YYYY-MM-DD, Taiwan),
 time (HH:MM, Taiwan), home, away (Chinese team names), homeScore,
 awayScore (null when not finished), venue, status, kind (A=regular,
@@ -58,6 +70,8 @@ import urllib.request
 from html.parser import HTMLParser
 
 BASE = "https://www.cpbl.com.tw"
+AWB_BASE = "https://awb.cpbl.com.tw"   # Asia Winter League, same API
+MLB_STATSAPI = "https://statsapi.mlb.com/api/v1/schedule"
 CUBELV_URL = "https://app-api.cubelv.com/mcp/taiwan-baseball"
 CUBELV_SOURCE = ("CubeLV Taiwan Baseball (https://cubelv.com/en/mcp/"
                  "taiwan-baseball/); schedule/scores via TheSportsDB, "
@@ -96,7 +110,7 @@ class Client:
 
     def __init__(self, session=None, opener=None):
         self.token = None
-        self._warmed_up = False
+        self._warmed_up = set()
         self.session = session
         self.opener = opener
         if self.session is None and self.opener is None:
@@ -137,8 +151,11 @@ class Client:
         else:
             headers["Sec-Fetch-Dest"] = "empty"
             headers["Sec-Fetch-Mode"] = "cors"
+            same_origin = referer and (
+                urllib.parse.urlsplit(referer).netloc
+                == urllib.parse.urlsplit(url).netloc)
             headers["Sec-Fetch-Site"] = (
-                "same-origin" if url.startswith(BASE + "/") else "same-site")
+                "same-origin" if same_origin else "same-site")
         if referer:
             headers["Referer"] = referer
         if is_xhr:
@@ -194,34 +211,36 @@ class Client:
                                     accept=accept, _retried=True)
             raise self._http_error(url, e.code, raw)
 
-    def _warm_up(self):
+    def _warm_up(self, base=BASE):
         """Visit the homepage once so WAF/session cookies get set."""
-        if self._warmed_up:
+        if base in self._warmed_up:
             return
-        self._warmed_up = True
+        self._warmed_up.add(base)
         try:
-            page = self.request(BASE + "/", accept="text/html",
+            page = self.request(base + "/", accept="text/html",
                                 _retried=True)
-            log("warm-up GET / ok")
+            log("warm-up GET", base + "/ ok")
             token = self._extract_token(page)
             if token and not self.token:
                 self.token = token
                 log("CSRF token from warm-up / len", len(token))
         except Exception as e:
-            log("WARNING warm-up GET / failed:", e)
+            log("WARNING warm-up GET", base + "/ failed:", e)
 
     @staticmethod
     def _extract_token(page):
         for pattern in (r"RequestVerificationToken:\s*'([^']+)'",
                         r'RequestVerificationToken:\s*"([^"]+)"',
-                        r'name="__RequestVerificationToken"[^>]*value="([^"]+)"',
+                        r"RequestVerificationToken['\"]?\s*[:=]\s*['\"]([^'\"]+)['\"]",
+                        r'name=["\']__RequestVerificationToken["\'][^>]*value=["\']([^"\']+)["\']',
+                        r'value=["\']([^"\']+)["\'][^>]*name=["\']__RequestVerificationToken["\']',
                         r'"RequestVerificationToken"\s*:\s*"([^"]+)"'):
             m = re.search(pattern, page or "")
             if m:
                 return m.group(1)
         return None
 
-    def refresh_token(self, page_path):
+    def refresh_token(self, page_path, base=BASE):
         """Best-effort CSRF token fetch; never raises.
 
         The WAF has been seen answering a fake 404 for /schedule from
@@ -231,7 +250,7 @@ class Client:
         on: POSTs are still sent, just without the token header, and
         the validation gate decides whether the scrape is usable.
         """
-        self._warm_up()
+        self._warm_up(base)
         candidates = []
         for path in (page_path, "/", "/standings/season", "/news"):
             if path not in candidates:
@@ -239,7 +258,7 @@ class Client:
         last_page = ""
         for path in candidates:
             try:
-                page = self.request(BASE + path, accept="text/html")
+                page = self.request(base + path, accept="text/html")
             except Exception as e:
                 log("WARNING token page", path, "failed:", e)
                 continue
@@ -295,12 +314,20 @@ def normalize_game(raw, year, kind):
     home_score = _to_int(_first(raw, "HomeTotalScore", "HomeScore"))
     away_score = _to_int(_first(raw, "VisitingTotalScore", "AwayScore",
                                "VisitingScore"))
-    # GameStatus: 1 scheduled, 2 in progress, 3/4 finished (site variants),
-    # 6 postponed/cancelled. Only trust scores for finished-looking games;
-    # a scheduled game may carry 0-0 placeholder scores.
-    finished = status in ("3", "4", "5") or (
-        status not in ("1", "2", "6") and home_score is not None
-        and away_score is not None and (home_score or away_score))
+    # Field semantics from the user's earlier scraper (ran against the
+    # live site): IsGameStop='1' means postponed/cancelled, and
+    # PresentStatus==1 means finished. GameStatus variants seen in the
+    # wild: 1 scheduled, 2 in progress, 3/4/5 finished, 6 postponed.
+    # Only trust scores for finished games; a scheduled game may carry
+    # 0-0 placeholder scores.
+    stopped = str(raw.get("IsGameStop") or "") == "1" or status == "6"
+    finished = not stopped and (
+        str(raw.get("PresentStatus") or "") == "1"
+        or status in ("3", "4", "5")
+        or (status not in ("1", "2") and home_score is not None
+            and away_score is not None and (home_score or away_score)))
+    if stopped:
+        status = "延賽/取消"
     if not finished:
         home_score = away_score = None
     sno = _first(raw, "GameSno", "GameSeq", "Sno")
@@ -351,53 +378,45 @@ def extract_game_records(payload_text):
     return []
 
 
-def fetch_games_month(client, year, month, kind):
-    """Try the known getgamedatas parameter shapes for one month."""
-    first = "%04d/%02d/01" % (year, month)
-    shapes = [
-        {"calendar": first, "kindCode": kind, "location": ""},
-        {"Calendar": first, "KindCode": kind},
-        {"kindCode": kind, "year": str(year), "month": str(month)},
-        {"KindCode": kind, "Year": str(year), "Month": str(month)},
-        {"calendar": "%04d-%02d" % (year, month), "kindCode": kind},
-    ]
-    last_error = ""
-    for shape in shapes:
-        try:
-            text = client.request(BASE + "/schedule/getgamedatas",
-                                  data=shape, referer=BASE + "/schedule")
-        except urllib.error.HTTPError as e:
-            # _http_error already logged status + response head.
-            last_error = "HTTP %s" % e.code
-            log("WARNING games", year, month, kind, "shape", list(shape),
-                "failed:", last_error, "- trying next shape")
-            continue
-        except Exception as e:  # network etc.
-            last_error = str(e)
-            log("WARNING games", year, month, kind, "shape", list(shape),
-                "failed:", last_error, "- trying next shape")
-            continue
-        records = extract_game_records(text)
-        if records is None:
-            last_error = "non-JSON response len=%d head=%r" % (
-                len(text), text[:120])
-            log("WARNING games", year, month, kind, "shape", list(shape),
-                "failed:", last_error, "- trying next shape")
-            continue
-        games = [g for g in (normalize_game(r, year, kind)
-                             for r in records) if g]
+def fetch_games_official(client, year, kind, base=BASE, month=1,
+                         keep_all=True):
+    """One getgamedatas POST in the shape the user's earlier scraper
+    proved against the live site: calendar='YYYY/MM/01', location='',
+    kindCode, with RequestVerificationToken (set by refresh_token) +
+    X-Requested-With + Referer=<base>/schedule headers. calendar=
+    January returns the whole year, so keep_all skips the month
+    filter; other months filter to that month (winter league)."""
+    shape = {"calendar": "%04d/%02d/01" % (year, month),
+             "location": "", "kindCode": kind}
+    try:
+        text = client.request(base + "/schedule/getgamedatas",
+                              data=shape, referer=base + "/schedule")
+    except urllib.error.HTTPError as e:
+        log("WARNING games", base, year, month, kind,
+            "failed: HTTP", e.code)
+        return []
+    except Exception as e:  # network etc.
+        log("WARNING games", base, year, month, kind, "failed:", e)
+        return []
+    records = extract_game_records(text)
+    if records is None:
+        log("WARNING games", base, year, month, kind,
+            "non-JSON response len=%d head=%r" % (len(text), text[:120]))
+        return []
+    games = [g for g in (normalize_game(r, year, kind)
+                         for r in records) if g]
+    if not keep_all:
         games = [g for g in games
                  if g["date"].startswith("%04d-%02d" % (year, month))]
-        if games:
-            log("games", year, month, kind, "shape", list(shape),
-                "->", len(games))
-            return games
-        last_error = "0 usable games (records=%d)" % len(records)
-        log("WARNING games", year, month, kind, "shape", list(shape),
-            "failed:", last_error, "- trying next shape")
-    log("WARNING games", year, month, kind,
-        "all parameter shapes failed, last error:", last_error)
-    return []
+    log("games", base, year, month, kind, "->", len(games),
+        "usable of", len(records), "records")
+    return games
+
+
+def fetch_games_month(client, year, month, kind):
+    """Back-compat wrapper: one month of one kind from cpbl.com.tw."""
+    return fetch_games_official(client, year, kind, month=month,
+                                keep_all=False)
 
 
 # ------------------------------------------------------------ standings
@@ -1240,18 +1259,166 @@ def fetch_coaches(cubelv, year):
 # ------------------------------------------------------------------ main
 def scrape_official_year(client, year):
     """Legacy cpbl.com.tw scrape for one year (OFFICIAL_SCRAPE=1 only;
-    the WAF fake-404s Actions IPs, so this is a fallback, not default)."""
+    the WAF fake-404s Actions IPs, so this is a fallback, not default).
+    calendar=January returns the whole year: one POST per kind. If
+    that yields nothing, fall back to per-month POSTs (Mar..Nov)."""
     client.refresh_token("/schedule")
     games, seen = [], set()
+
+    def add(rows):
+        for g in rows:
+            if g["id"] not in seen:
+                seen.add(g["id"])
+                games.append(g)
+
     for kind in KINDS:
-        for month in MONTHS:
-            for g in fetch_games_month(client, year, month, kind):
-                if g["id"] not in seen:
-                    seen.add(g["id"])
-                    games.append(g)
-            time.sleep(0.3)
+        add(fetch_games_official(client, year, kind, month=1))
+        time.sleep(0.3)
+    if not games:
+        log("official January shape returned 0 games", year,
+            "- trying per-month shapes")
+        for kind in KINDS:
+            for month in MONTHS:
+                add(fetch_games_month(client, year, month, kind))
+                time.sleep(0.3)
     games.sort(key=lambda g: (g["date"], g["time"], str(g["gameSno"])))
     return games
+
+
+# ------------------------------------------------------- international
+# Team-name translation + endpoints from the user's earlier scraper.
+WBC_TEAM_ZH = {
+    "Chinese Taipei": "中華台北", "Taiwan": "中華台北",
+    "Japan": "日本", "Korea": "韓國", "South Korea": "韓國",
+    "United States": "美國", "USA": "美國",
+    "Dominican Republic": "多明尼加", "Venezuela": "委內瑞拉",
+    "Puerto Rico": "波多黎各", "Mexico": "墨西哥", "Cuba": "古巴",
+    "Canada": "加拿大", "Italy": "義大利", "Netherlands": "荷蘭",
+    "Australia": "澳洲", "Panama": "巴拿馬", "Colombia": "哥倫比亞",
+    "Israel": "以色列", "Great Britain": "英國", "Czechia": "捷克",
+    "Czech Republic": "捷克", "Nicaragua": "尼加拉瓜",
+    "Brazil": "巴西", "China": "中國", "Germany": "德國",
+    "Spain": "西班牙", "France": "法國", "South Africa": "南非",
+    "Philippines": "菲律賓", "Thailand": "泰國", "Pakistan": "巴基斯坦",
+    "New Zealand": "紐西蘭", "Argentina": "阿根廷",
+}
+
+
+def _wbc_team_zh(name):
+    return WBC_TEAM_ZH.get(str(name or "").strip(), str(name or "").strip())
+
+
+def normalize_wbc_game(raw):
+    """One MLB Stats API game -> app game fields (Taiwan time)."""
+    try:
+        dt = datetime.datetime.fromisoformat(
+            str(raw["gameDate"]).replace("Z", "+00:00"))
+    except (KeyError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    dt = dt.astimezone(datetime.timezone(datetime.timedelta(hours=8)))
+    teams = raw.get("teams") or {}
+    away, home = teams.get("away") or {}, teams.get("home") or {}
+    away_name = _wbc_team_zh((away.get("team") or {}).get("name"))
+    home_name = _wbc_team_zh((home.get("team") or {}).get("name"))
+    if not away_name or not home_name:
+        return None
+    status = (raw.get("status") or {}).get("abstractGameState") or ""
+    finished = status == "Final"
+    return {
+        "id": "wbc-%s" % raw.get("gamePk"),
+        "date": dt.strftime("%Y-%m-%d"),
+        "time": dt.strftime("%H:%M"),
+        "home": home_name,
+        "away": away_name,
+        "homeScore": _to_int(home.get("score")) if finished else None,
+        "awayScore": _to_int(away.get("score")) if finished else None,
+        "venue": str((raw.get("venue") or {}).get("name") or ""),
+        "status": status,
+        "kind": "WBC",
+        "league": "WBC 世界棒球經典賽",
+        "gameSno": raw.get("gamePk"),
+        "winningPitcher": "", "losingPitcher": "",
+        "savePitcher": "", "mvp": "",
+    }
+
+
+def fetch_wbc(get_fn=None, now=None):
+    """WBC schedule/results from the MLB Stats API (sportId=51).
+
+    One request covering roughly the last 5 years through the next
+    tournament window. Best-effort: any failure logs and returns [].
+    get_fn(url) -> text is injectable for offline tests."""
+    now = now or datetime.datetime.now(
+        datetime.timezone(datetime.timedelta(hours=8)))
+    start = "%04d-01-01" % (now.year - 4)
+    end = "%04d-12-31" % (now.year + 4)
+    url = MLB_STATSAPI + "?" + urllib.parse.urlencode(
+        {"sportId": 51, "startDate": start, "endDate": end})
+    try:
+        if get_fn is not None:
+            text = get_fn(url)
+        else:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": UA,
+                              "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read()
+                if resp.headers.get("Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+                text = raw.decode("utf-8", "replace")
+        payload = json.loads(text)
+    except Exception as e:
+        log("WARNING WBC fetch failed:", e, "- skipping")
+        return []
+    games, seen = [], set()
+    for day in payload.get("dates") or []:
+        for raw in day.get("games") or []:
+            series = str(raw.get("seriesDescription") or "")
+            if series and "Classic" not in series \
+                    and "World Baseball" not in series:
+                continue
+            g = normalize_wbc_game(raw)
+            if g and g["id"] not in seen:
+                seen.add(g["id"])
+                games.append(g)
+    games.sort(key=lambda g: (g["date"], g["time"], str(g["gameSno"])))
+    log("WBC games", len(games), "range", start, "to", end)
+    return games
+
+
+def fetch_winter_league(client, year):
+    """Asia Winter League (awb.cpbl.com.tw), same getgamedatas API.
+
+    Kinds/months from the user's earlier scraper (kinds P/C/E/A,
+    calendar months 1/11/12 - the season spans Nov..Dec). Best-effort:
+    failure logs and returns []."""
+    try:
+        client.refresh_token("/schedule", base=AWB_BASE)
+        games, seen = [], set()
+        for kind in ("P", "C", "E", "A"):
+            for month in (1, 11, 12):
+                rows = fetch_games_official(
+                    client, year, kind, base=AWB_BASE, month=month,
+                    keep_all=(month == 1))
+                for g in rows:
+                    if g["id"] in seen:
+                        continue
+                    seen.add(g["id"])
+                    g = dict(g)
+                    g["id"] = "awb-" + str(g["id"])
+                    g["kind"] = "AWB"
+                    g["league"] = "亞洲冬盟"
+                    games.append(g)
+                time.sleep(0.3)
+        games.sort(key=lambda g: (g["date"], g["time"],
+                                  str(g["gameSno"])))
+        log("winter league games", year, len(games))
+        return games
+    except Exception as e:
+        log("WARNING winter league fetch failed:", e, "- skipping")
+        return []
 
 
 def scrape(years, cubelv=None, client=None):
@@ -1315,11 +1482,33 @@ def scrape(years, cubelv=None, client=None):
             "coaches", len(coaches))
     log("CubeLV tool calls used:", cubelv.calls,
         "(no-sign-in budget 120/10min)")
+    # International: WBC (MLB Stats API) + Asia Winter League
+    # (awb.cpbl.com.tw). Both best-effort, never fail validation.
+    wbc_games = fetch_wbc()
+    winter_games, winter_seen = [], set()
+    try:
+        leader_client = leader_client or Client()
+        for wyear in (now_year - 1, now_year):
+            for g in fetch_winter_league(leader_client, wyear):
+                key = (g["date"], g["time"], g["home"], g["away"])
+                if key not in winter_seen:
+                    winter_seen.add(key)
+                    winter_games.append(g)
+    except Exception as e:
+        log("WARNING winter league crashed:", e, "- skipping")
+    winter_games.sort(key=lambda g: (g["date"], g["time"]))
+    log("international WBC", len(wbc_games),
+        "winterLeague", len(winter_games))
     return {
         "updatedAt": datetime.datetime.now(
             datetime.timezone(datetime.timedelta(hours=8))).isoformat(),
-        "source": CUBELV_SOURCE,
+        "source": CUBELV_SOURCE + ("; WBC: MLB Stats API "
+                                   "(statsapi.mlb.com, sportId=51); "
+                                   "Asia Winter League: "
+                                   "awb.cpbl.com.tw"),
         "seasons": seasons,
+        "international": {"wbc": wbc_games,
+                          "winterLeague": winter_games},
     }
 
 
