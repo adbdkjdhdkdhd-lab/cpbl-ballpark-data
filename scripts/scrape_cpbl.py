@@ -193,26 +193,62 @@ class Client:
             return
         self._warmed_up = True
         try:
-            self.request(BASE + "/", accept="text/html", _retried=True)
+            page = self.request(BASE + "/", accept="text/html",
+                                _retried=True)
             log("warm-up GET / ok")
+            token = self._extract_token(page)
+            if token and not self.token:
+                self.token = token
+                log("CSRF token from warm-up / len", len(token))
         except Exception as e:
             log("WARNING warm-up GET / failed:", e)
 
-    def refresh_token(self, page_path):
-        self._warm_up()
-        page = self.request(BASE + page_path, accept="text/html")
+    @staticmethod
+    def _extract_token(page):
         for pattern in (r"RequestVerificationToken:\s*'([^']+)'",
                         r'RequestVerificationToken:\s*"([^"]+)"',
                         r'name="__RequestVerificationToken"[^>]*value="([^"]+)"',
                         r'"RequestVerificationToken"\s*:\s*"([^"]+)"'):
-            m = re.search(pattern, page)
+            m = re.search(pattern, page or "")
             if m:
-                self.token = m.group(1)
-                log("CSRF token from", page_path, "len", len(self.token))
+                return m.group(1)
+        return None
+
+    def refresh_token(self, page_path):
+        """Best-effort CSRF token fetch; never raises.
+
+        The WAF has been seen answering a fake 404 for /schedule from
+        datacenter IPs while / loads fine, so try the requested page
+        first, then other pages that embed the same token. If every
+        page fails (or none carries a token), log a warning and carry
+        on: POSTs are still sent, just without the token header, and
+        the validation gate decides whether the scrape is usable.
+        """
+        self._warm_up()
+        candidates = []
+        for path in (page_path, "/", "/standings/season", "/news"):
+            if path not in candidates:
+                candidates.append(path)
+        last_page = ""
+        for path in candidates:
+            try:
+                page = self.request(BASE + path, accept="text/html")
+            except Exception as e:
+                log("WARNING token page", path, "failed:", e)
+                continue
+            last_page = page
+            token = self._extract_token(page)
+            if token:
+                self.token = token
+                log("CSRF token from", path, "len", len(self.token))
                 return page
-        log("WARNING: no CSRF token found on", page_path,
-            "page len", len(page))
-        return page
+            log("WARNING: no CSRF token found on", path,
+                "page len", len(page))
+        log("WARNING: no CSRF token from any of", candidates,
+            "- continuing with token",
+            "from earlier page" if self.token else "None",
+            "(POSTs will still be sent)")
+        return last_page
 
 
 # ---------------------------------------------------------------- games
@@ -324,15 +360,22 @@ def fetch_games_month(client, year, month, kind):
             text = client.request(BASE + "/schedule/getgamedatas",
                                   data=shape, referer=BASE + "/schedule")
         except urllib.error.HTTPError as e:
+            # _http_error already logged status + response head.
             last_error = "HTTP %s" % e.code
+            log("WARNING games", year, month, kind, "shape", list(shape),
+                "failed:", last_error, "- trying next shape")
             continue
         except Exception as e:  # network etc.
             last_error = str(e)
+            log("WARNING games", year, month, kind, "shape", list(shape),
+                "failed:", last_error, "- trying next shape")
             continue
         records = extract_game_records(text)
         if records is None:
             last_error = "non-JSON response len=%d head=%r" % (
                 len(text), text[:120])
+            log("WARNING games", year, month, kind, "shape", list(shape),
+                "failed:", last_error, "- trying next shape")
             continue
         games = [g for g in (normalize_game(r, year, kind)
                              for r in records) if g]
@@ -343,7 +386,10 @@ def fetch_games_month(client, year, month, kind):
                 "->", len(games))
             return games
         last_error = "0 usable games (records=%d)" % len(records)
-    log("WARNING games", year, month, kind, "failed:", last_error)
+        log("WARNING games", year, month, kind, "shape", list(shape),
+            "failed:", last_error, "- trying next shape")
+    log("WARNING games", year, month, kind,
+        "all parameter shapes failed, last error:", last_error)
     return []
 
 
@@ -433,7 +479,9 @@ def fetch_standings(client, year):
                                   data=shape,
                                   referer=BASE + "/standings/season")
         except Exception as e:
-            log("WARNING standings", year, shape, e)
+            # HTTP status + response head already logged by _http_error.
+            log("WARNING standings", year, "shape", list(shape),
+                "failed:", e, "- trying next shape")
             continue
         tables = parse_tables(text)
         rows = standings_from_tables(tables)
@@ -446,6 +494,9 @@ def fetch_standings(client, year):
             return rows, team_tables
         log("WARNING standings", year, "shape", list(shape),
             "tables", len(tables), "no W-L-T rows; head", text[:120])
+    log("WARNING standings", year,
+        "unavailable (all shapes failed); skipping standings,",
+        "games for this year are still produced")
     return [], []
 
 
@@ -489,8 +540,17 @@ def scrape(years):
                         games.append(g)
                 time.sleep(0.3)   # be polite to the official site
         games.sort(key=lambda g: (g["date"], g["time"], str(g["gameSno"])))
-        standings, team_tables = fetch_standings(client, year)
-        leaders = fetch_leaders(client, year)
+        try:
+            standings, team_tables = fetch_standings(client, year)
+        except Exception as e:
+            log("WARNING standings", year, "crashed:", e,
+                "- skipping standings, keeping games")
+            standings, team_tables = [], []
+        try:
+            leaders = fetch_leaders(client, year)
+        except Exception as e:
+            log("WARNING leaders", year, "crashed:", e, "- skipping")
+            leaders = {}
         seasons[str(year)] = {
             "games": games,
             "standings": standings,
@@ -549,6 +609,11 @@ def main(argv):
               file=sys.stderr)
         for p in problems:
             print("  -", p, file=sys.stderr)
+        print("  diagnosis: see [scrape] WARNING lines above for the "
+              "per-page/per-shape HTTP status and response heads "
+              "(e.g. WAF fake 404 on /schedule from datacenter IPs); "
+              "previous data file was NOT overwritten.",
+              file=sys.stderr)
         return 1
     if probe:
         log("probe ok; not writing output")
