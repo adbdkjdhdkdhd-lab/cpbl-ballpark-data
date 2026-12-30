@@ -33,11 +33,16 @@ time (HH:MM), home, away (Chinese team names), homeScore, awayScore
 Series, E=playoff challenge), gameSno, winningPitcher, losingPitcher,
 savePitcher, mvp.
 
-Stdlib only (urllib). Env: YEARS="2026,2025" to override the default
-(current year + previous 5). --probe prints endpoint diagnostics.
+Transport: curl_cffi with Chrome TLS impersonation when available
+(the site WAF returns 403 to plain urllib from datacenter IPs, e.g.
+GitHub Actions); falls back to stdlib urllib otherwise. The workflow
+pip-installs curl_cffi before scraping. Env: YEARS="2026,2025" to
+override the default (current year + previous 5). --probe prints
+endpoint diagnostics.
 """
 import datetime
 import gzip
+import io
 import html as html_lib
 import http.cookiejar
 import json
@@ -65,39 +70,136 @@ def log(*args):
     print("[scrape]", *args, flush=True)
 
 
+try:
+    from curl_cffi import requests as _cffi_requests
+except Exception:  # not installed (local dev) -> urllib fallback
+    _cffi_requests = None
+
+
 class Client:
-    """urllib opener with cookies + CPBL CSRF token handling."""
+    """HTTP client with cookies + CPBL CSRF token handling.
 
-    def __init__(self):
-        self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(self.jar))
+    Prefers curl_cffi impersonating Chrome: cpbl.com.tw's WAF answers
+    403 to plain urllib from datacenter IPs (GitHub Actions), both on
+    TLS fingerprint and header shape. Falls back to urllib when
+    curl_cffi is not installed. request()/refresh_token() signatures
+    and error behaviour (urllib.error.HTTPError on HTTP >= 400) are
+    the same on both transports.
+    """
+
+    def __init__(self, session=None, opener=None):
         self.token = None
+        self._warmed_up = False
+        self.session = session
+        self.opener = opener
+        if self.session is None and self.opener is None:
+            if _cffi_requests is not None:
+                self.session = _cffi_requests.Session(impersonate="chrome")
+            else:
+                self.jar = http.cookiejar.CookieJar()
+                self.opener = urllib.request.build_opener(
+                    urllib.request.HTTPCookieProcessor(self.jar))
+        self.transport = "curl_cffi" if self.session is not None else "urllib"
+        log("transport:", self.transport)
 
-    def request(self, url, data=None, referer=None, accept="*/*"):
+    def _headers(self, url, data, referer, accept):
+        is_xhr = data is not None
+        is_document = not is_xhr and "text/html" in accept
         headers = {
-            "User-Agent": UA,
             "Accept": accept,
-            "Accept-Language": "zh-TW,zh;q=0.9",
-            "Accept-Encoding": "gzip",
+            "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
         }
+        if self.session is None:
+            # curl_cffi's impersonation supplies a UA / sec-ch-ua /
+            # Accept-Encoding matching its TLS fingerprint; overriding
+            # them with stale values would re-create the mismatch the
+            # WAF flags. urllib needs them spelled out.
+            headers["User-Agent"] = UA
+            headers["Accept-Encoding"] = "gzip"
+            headers["sec-ch-ua"] = ('"Chromium";v="126", "Google Chrome";'
+                                    'v="126", "Not-A.Brand";v="99"')
+            headers["sec-ch-ua-mobile"] = "?0"
+            headers["sec-ch-ua-platform"] = '"Linux"'
+        if is_document:
+            headers["Upgrade-Insecure-Requests"] = "1"
+            headers["Cache-Control"] = "max-age=0"
+            headers["Sec-Fetch-Dest"] = "document"
+            headers["Sec-Fetch-Mode"] = "navigate"
+            headers["Sec-Fetch-Site"] = "same-origin" if referer else "none"
+            headers["Sec-Fetch-User"] = "?1"
+        else:
+            headers["Sec-Fetch-Dest"] = "empty"
+            headers["Sec-Fetch-Mode"] = "cors"
+            headers["Sec-Fetch-Site"] = (
+                "same-origin" if url.startswith(BASE + "/") else "same-site")
         if referer:
             headers["Referer"] = referer
+        if is_xhr:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            headers["X-Requested-With"] = "XMLHttpRequest"
+            origin = urllib.parse.urlsplit(url)
+            headers["Origin"] = "%s://%s" % (origin.scheme, origin.netloc)
+            if self.token:
+                headers["RequestVerificationToken"] = self.token
+        return headers
+
+    def _http_error(self, url, code, raw):
+        text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+        log("HTTP", code, url, "response head:", repr(text[:300]))
+        return urllib.error.HTTPError(
+            url, code, "HTTP %s" % code, hdrs=None,
+            fp=io.BytesIO(text.encode("utf-8", "replace")))
+
+    def request(self, url, data=None, referer=None, accept="*/*",
+                _retried=False):
+        headers = self._headers(url, data, referer, accept)
+        if self.session is not None:
+            resp = self.session.request(
+                "POST" if data is not None else "GET", url,
+                data=data, headers=headers, timeout=30)
+            raw = resp.content or b""
+            if resp.status_code >= 400:
+                if resp.status_code == 403 and not _retried:
+                    log("403 on", url, "- warming up and retrying once")
+                    self._warm_up()
+                    time.sleep(2)
+                    return self.request(url, data=data, referer=referer,
+                                        accept=accept, _retried=True)
+                raise self._http_error(url, resp.status_code, raw)
+            return raw.decode("utf-8", "replace")
         body = None
         if data is not None:
             body = urllib.parse.urlencode(data).encode("utf-8")
-            headers["Content-Type"] = "application/x-www-form-urlencoded"
-            headers["X-Requested-With"] = "XMLHttpRequest"
-            if self.token:
-                headers["RequestVerificationToken"] = self.token
         req = urllib.request.Request(url, data=body, headers=headers)
-        with self.opener.open(req, timeout=30) as resp:
-            raw = resp.read()
-            if resp.headers.get("Content-Encoding") == "gzip":
-                raw = gzip.decompress(raw)
-            return raw.decode("utf-8", "replace")
+        try:
+            with self.opener.open(req, timeout=30) as resp:
+                raw = resp.read()
+                if resp.headers.get("Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+                return raw.decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            raw = e.read() if e.fp is not None else b""
+            if e.code == 403 and not _retried:
+                log("403 on", url, "- warming up and retrying once")
+                self._warm_up()
+                time.sleep(2)
+                return self.request(url, data=data, referer=referer,
+                                    accept=accept, _retried=True)
+            raise self._http_error(url, e.code, raw)
+
+    def _warm_up(self):
+        """Visit the homepage once so WAF/session cookies get set."""
+        if self._warmed_up:
+            return
+        self._warmed_up = True
+        try:
+            self.request(BASE + "/", accept="text/html", _retried=True)
+            log("warm-up GET / ok")
+        except Exception as e:
+            log("WARNING warm-up GET / failed:", e)
 
     def refresh_token(self, page_path):
+        self._warm_up()
         page = self.request(BASE + page_path, accept="text/html")
         for pattern in (r"RequestVerificationToken:\s*'([^']+)'",
                         r'RequestVerificationToken:\s*"([^"]+)"',
