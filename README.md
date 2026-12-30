@@ -4,10 +4,15 @@
 
 - `.github/workflows/update-data.yml`：每天台灣時間 23:40（UTC 15:40）自動執行，
   也可在 Actions 分頁手動 Run workflow。
-- `scripts/scrape_cpbl.py`：用 Python（標準函式庫 urllib）爬 CPBL 官方網站
-  cpbl.com.tw 的完整賽程/比分（逐月、近 6 年，含例行賽/季後挑戰賽/台灣大賽）、
-  戰績表、團隊數據表，以及官方數據站 stats.cpbl.com.tw 的進階排行榜。
-  爬取或驗證失敗時 workflow 會失敗並印出原因，**不會覆蓋**舊的加密資料。
+- `scripts/scrape_cpbl.py`：用 Python（標準函式庫 urllib）抓完整賽程/比分/
+  戰績/球員數據（2023 年起含明年賽程，含例行賽/季後挑戰賽/台灣大賽）。
+  主來源是 **CubeLV Taiwan Baseball 開放資料 MCP**（免登入，
+  https://cubelv.com/en/mcp/taiwan-baseball/ ）：賽程比分源自 TheSportsDB、
+  完整比賽紀錄源自 rebas.tw Open Data（ODC-By 1.0 授權，需標示來源）；
+  進階排行榜來自官方數據站 stats.cpbl.com.tw。官網 cpbl.com.tw 從 GitHub
+  Actions IP 被 WAF 擋（假 404/403），直爬程式保留但預設關閉
+  （`OFFICIAL_SCRAPE=1` 才啟用當備援）。教練資料目前無來源，輸出空陣列。
+  抓取或驗證失敗時 workflow 會失敗並印出原因，**不會覆蓋**舊的加密資料。
 - `scripts/encrypt_data.py`：用 `DATA_PASSWORD` secret 把 JSON 加密成
   `data/cpbl-data.enc.js`（ChaCha20 + PBKDF2-HMAC-SHA256 + HMAC 驗證）。
 - App 下載 `data/cpbl-data.enc.js` 後，用 APK 內建的同一組密碼解密顯示。
