@@ -616,6 +616,7 @@ class CubeLVClient:
         self._post_fn = post_fn or self._urllib_post
         self._sleep = sleep_fn
         self.calls = 0
+        self.rate_wait_total = 0   # seconds slept on rate limits (cap 300)
         self.tools = {}          # name -> inputSchema (from tools/list)
         self._initialized = False
 
@@ -726,15 +727,34 @@ class CubeLVClient:
                 text = part.get("text") or ""
                 break
         if result.get("isError"):
-            if not _rate_retried:
-                m = re.search(r"(\d+)\s*(?:minutes?|分鐘)", text)
-                if m or "limit" in text.lower():
-                    wait = min(int(m.group(1)) * 60 + 5, 660) if m else 60
+            # A parameter-validation error mentioning "limit"/"range"
+            # (e.g. "limit must be between 1 and 50") is NOT a rate
+            # limit: waiting never fixes it. Only wait when the text
+            # actually says to retry after some minutes, and cap the
+            # total waiting across the whole run at 5 minutes so a
+            # misclassified error can never hang the job for an hour.
+            low = text.lower()
+            validation = any(k in low for k in (
+                "must be", "between", "invalid", "out of range",
+                "1-50", "1 and 50", "too large", "exceeds maximum"))
+            m = re.search(r"(\d+)\s*(?:minutes?|分鐘)", text)
+            rate = (not validation and m and any(k in low for k in (
+                "rate", "usage", "too many", "try again", "wait",
+                "limit reached", "quota")))
+            if rate and not _rate_retried:
+                wait = int(m.group(1)) * 60 + 5
+                remaining = 300 - self.rate_wait_total
+                if remaining > 0:
+                    wait = min(wait, remaining)
                     log("CubeLV rate limit on", name, "- waiting", wait,
-                        "s then retrying once:", text[:160])
+                        "s (total waited", self.rate_wait_total + wait,
+                        "of max 300) then retrying once:", text[:160])
+                    self.rate_wait_total += wait
                     self._sleep(wait)
                     return self.call_tool(name, arguments,
                                           _rate_retried=True)
+                log("CubeLV rate limit on", name,
+                    "- wait budget exhausted, not waiting:", text[:160])
             raise RuntimeError("CubeLV tool %s error: %s"
                                % (name, text[:300]))
         if result.get("structuredContent") is not None:
@@ -747,9 +767,20 @@ class CubeLVClient:
 
     def call_paged(self, tool, method, args):
         """tools/call following page.nextOffset (offset sits next to
-        method/args) until a page has no nextOffset. Returns (rows,
-        last_payload). Rows are extracted tolerantly from each page."""
+        method/args, per CubeLV docs) until the list is exhausted.
+        Returns (rows, last_payload).
+
+        Real-run lesson: a season came back with exactly `limit`
+        rows and paging never advanced, so do not trust one field
+        path. nextOffset is looked up in every plausible place
+        (page / data.page / pagination / meta / top level, camelCase
+        or snake_case); if a full page arrives with no nextOffset,
+        synthesize offset = rows so far and keep going; if the
+        server ignores offset and repeats a page, stop instead of
+        looping (callers can fall back to date-range segments)."""
         rows, offset, payload, pages = [], None, {}, 0
+        limit = args.get("limit")
+        seen_pages = set()
         while True:
             arguments = {"method": method, "args": dict(args)}
             if offset is not None:
@@ -757,22 +788,54 @@ class CubeLVClient:
             payload = self.call_tool(tool, arguments)
             pages += 1
             page_rows = extract_rows(payload)
-            rows.extend(page_rows)
-            page = {}
-            if isinstance(payload, dict):
-                page = payload.get("page") or {}
-                if not page and isinstance(payload.get("data"), dict):
-                    page = payload["data"].get("page") or {}
-            next_offset = page.get("nextOffset") if isinstance(
-                page, dict) else None
+            signature = tuple(
+                str(_first(r, "id", "gameId", "name", "date") or
+                    json.dumps(r, sort_keys=True, ensure_ascii=False))
+                for r in page_rows)
+            duplicate = bool(page_rows) and signature in seen_pages
+            seen_pages.add(signature)
+            if not duplicate:
+                rows.extend(page_rows)
+            next_offset = _next_offset(payload)
+            synthetic = False
+            if (next_offset is None and not duplicate and limit
+                    and len(page_rows) >= int(limit)):
+                # Full page, no cursor: page by cumulative count.
+                next_offset = len(rows)
+                synthetic = True
             log("CubeLV", tool, args, "page", pages, "rows",
                 len(page_rows), "total", len(rows),
-                "nextOffset", next_offset)
-            if next_offset is None or next_offset == offset or pages > 60:
+                "nextOffset", next_offset,
+                "(synthetic)" if synthetic else "",
+                "(duplicate page, offset ignored)" if duplicate else "")
+            if (duplicate or not page_rows or next_offset is None
+                    or next_offset == offset or pages > 60):
                 break
             offset = next_offset
         return rows, payload
 
+
+
+def _next_offset(payload):
+    """nextOffset from any plausible CubeLV payload shape."""
+    if not isinstance(payload, dict):
+        return None
+    containers = [payload]
+    data = payload.get("data")
+    if isinstance(data, dict):
+        containers.append(data)
+    for box in containers:
+        for key in ("page", "pagination", "meta", "paging"):
+            page = box.get(key)
+            if isinstance(page, dict):
+                for field in ("nextOffset", "next_offset", "next",
+                              "cursor", "nextCursor"):
+                    if page.get(field) is not None:
+                        return page[field]
+        for field in ("nextOffset", "next_offset", "nextCursor"):
+            if box.get(field) is not None:
+                return box[field]
+    return None
 
 def extract_rows(payload):
     """Pull the row list out of a CubeLV {data, source, page} payload."""
@@ -928,6 +991,41 @@ def fetch_cubelv_games(cubelv, year):
                 "failed:", e, "- trying next shape")
     if rows is None:
         raise last_error
+    if 200 <= len(rows) < 300:
+        # Truncated at the page limit and offset paging did not
+        # advance (real Actions run: exactly 200/season). A CPBL
+        # season is 300-360 regular games plus playoffs, so re-fetch
+        # in monthly date-range segments (each well under the limit)
+        # and merge. Only triggered in the truncation band, so a
+        # genuinely empty/future season costs no extra calls.
+        log("CubeLV games", year, "only", len(rows),
+            "rows - falling back to monthly from/to segments")
+        import calendar as _calendar
+        merged = {}
+        def _key(raw):
+            return str(_first(raw, "id", "gameId") or
+                       json.dumps(raw, sort_keys=True,
+                                  ensure_ascii=False))
+        for raw in rows:
+            merged[_key(raw)] = raw
+        for month in range(3, 12):
+            last_day = _calendar.monthrange(year, month)[1]
+            seg_args = {"from": "%04d%02d01" % (year, month),
+                        "to": "%04d%02d%02d" % (year, month, last_day),
+                        "limit": 200}
+            try:
+                seg_rows, _ = cubelv.call_paged(
+                    "get_games", "baseballGames", seg_args)
+            except Exception as e:
+                log("WARNING CubeLV games", year, "segment", seg_args,
+                    "failed:", e)
+                continue
+            for raw in seg_rows:
+                merged[_key(raw)] = raw
+            log("CubeLV games", year, "segment", month, "rows",
+                len(seg_rows), "merged total", len(merged))
+        if len(merged) > len(rows):
+            rows = list(merged.values())
     games, seen = [], set()
     for raw in rows:
         g = normalize_cubelv_game(raw, year)
@@ -1187,7 +1285,7 @@ def fetch_players(cubelv, year, leaders):
         try:
             rows, _ = cubelv.call_paged(
                 "get_player_stats", "baseballPlayers",
-                {"season": year, "limit": 200})
+                {"season": year, "limit": 50})
             _merge_players(merged, rows)
             log("CubeLV players", year, "unfiltered rows", len(rows),
                 "unique", len(merged))
@@ -1199,7 +1297,7 @@ def fetch_players(cubelv, year, leaders):
                 try:
                     rows, _ = cubelv.call_paged(
                         "get_player_stats", "baseballPlayers",
-                        {"season": year, "stat": stat, "limit": 200})
+                        {"season": year, "stat": stat, "limit": 50})
                 except Exception as e:
                     log("WARNING CubeLV players", year, "stat", stat,
                         "failed:", e)
@@ -1239,7 +1337,7 @@ def fetch_coaches(cubelv, year):
     for tool in coach_tools:
         try:
             rows, _ = cubelv.call_paged(tool, "baseballCoaches",
-                                        {"season": year, "limit": 200})
+                                        {"season": year, "limit": 50})
         except Exception as e:
             log("WARNING coaches", year, tool, "failed:", e)
             continue
