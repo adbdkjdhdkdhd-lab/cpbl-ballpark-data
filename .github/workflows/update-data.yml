@@ -10,12 +10,13 @@ permissions:
 
 concurrency:
   group: update-cpbl-data
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   update:
     name: Scrape and encrypt CPBL data
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Check out data repo
         uses: actions/checkout@v4
